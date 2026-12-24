@@ -10844,6 +10844,69 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("holds a nested launch for the next wake when its owner's run failed", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness();
+      const latest = (taskId: string) =>
+        h.harness
+          .eventsOf("subagent.updated")
+          .findLast((e) => e.subagent.nativeTaskRef?.nativeId === taskId)?.subagent;
+
+      yield* h.startTurn("Audit in the background.");
+      yield* h.claude.emitAll([
+        F.assistantToolUse({
+          id: "toolu-failed-outer",
+          name: "Agent",
+          input: { description: "Outer", prompt: "Audit" },
+        }),
+        subagentStarted({ taskId: "task-failed-outer", toolUseId: "toolu-failed-outer" }),
+        F.result({ subtype: "error_during_execution", isError: true, errors: ["boom"] }),
+      ]);
+      assert.equal((yield* h.awaitTerminal(1)).status, "failed");
+      yield* h.startTurn("Any news?");
+      yield* h.finishTurn("Not yet.");
+
+      yield* h.claude.emitAll([
+        F.assistantToolUse(
+          {
+            id: "toolu-failed-nested",
+            name: "Agent",
+            input: { description: "Nested check", prompt: "Check" },
+          },
+          { parentToolUseId: "toolu-failed-outer" },
+        ),
+        subagentStarted({
+          taskId: "task-failed-nested",
+          toolUseId: "toolu-failed-nested",
+          description: "Nested check",
+          spawnDepth: 2,
+        }),
+      ]);
+      yield* h.claude.emit(
+        F.taskProgress({ taskId: "task-failed-outer", description: "Waiting on the nested check" }),
+      );
+      yield* h.harness.awaitEventOf(
+        "subagent.updated",
+        (e) => e.subagent.progress === "Waiting on the nested check",
+      );
+      // The failed run no longer listens, so a row naming it would be lost.
+      assert.isUndefined(latest("task-failed-nested"));
+
+      yield* h.claude.emitAll([
+        F.taskNotification({ taskId: "task-failed-nested", toolUseId: "toolu-failed-nested" }),
+        F.taskNotification({ taskId: "task-failed-outer", toolUseId: "toolu-failed-outer" }),
+        F.result({ result: "The audit finished." }),
+      ]);
+      yield* h.awaitContinuation(1);
+      const wake = yield* h.startWakeTurn();
+      yield* h.awaitTerminal(3);
+      const nested = latest("task-failed-nested");
+      assert.equal(nested?.runId, wake.runId);
+      assert.equal(nested?.title, "Nested check");
+      assert.equal(nested?.status, "completed");
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect.each(["exit", "Stop"] as const)(
     "settles a plain background subagent and its open call on %s after the root turn completes",
     (reason) =>

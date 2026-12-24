@@ -7385,6 +7385,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const subagentToolCalls = new Map<string, ActiveClaudeToolCall>();
         const pendingSubagentLaunchesByToolUseId = new Map<string, PendingClaudeSubagentLaunch>();
         const settledTurnByNativeThread = new Map<string, ActiveClaudeTurnContext>();
+        // A failed run stops listening once a later run starts, even while its agents still work.
+        const runsEndedWithoutCompleting = new Set<RunId>();
         const subagentStopOutcomes = new Map<
           string,
           Deferred.Deferred<ProviderAdapter.ProviderAdapterSubagentOutcome>
@@ -12096,8 +12098,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           yield* clearUnansweredRequestWatch(input.context);
           if (input.status === "completed") {
             settledTurnByNativeThread.set(input.context.nativeThreadId, input.context);
+            runsEndedWithoutCompleting.delete(input.context.input.runId);
           } else {
             settledTurnByNativeThread.delete(input.context.nativeThreadId);
+            runsEndedWithoutCompleting.add(input.context.input.runId);
           }
           yield* Ref.update(interruptedTurns, (current) => {
             const next = new Set(current);
@@ -13014,6 +13018,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             return null;
           }
           const subagent = (yield* Ref.get(sessionSubagentsByTaskId)).get(taskId);
+          if (
+            message.type === "system" &&
+            message.subtype === "task_started" &&
+            subagent?.task.runId != null &&
+            runsEndedWithoutCompleting.has(subagent.task.runId)
+          ) {
+            return null;
+          }
           return subagent?.task.status === "running" ? settled : null;
         });
 
